@@ -16,6 +16,7 @@ from manifest_metadata import entry_commitment, key
 SIZES = {"fit": 60, "diagnostic": 72, "final": 48}
 ROLES = ("deep", "bright")
 LIMIT = 1024 * 1024
+RESERVED_ID = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])", re.IGNORECASE)
 
 
 class CoverageError(ValueError):
@@ -48,6 +49,7 @@ def parse_rows(lines, expected=None):
             raise ValueError("invalid prompt row")
         identifier, text = fields
         if (not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", identifier)
+                or RESERVED_ID.fullmatch(identifier)
                 or not text.strip() or len(text) > 1000
                 or any(unicodedata.category(c).startswith("C") for c in text)
                 or expected is not None and not re.fullmatch(r"[A-Za-z '.,?!;:-]+", text)

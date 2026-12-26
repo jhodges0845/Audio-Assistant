@@ -117,6 +117,9 @@ text metadata, never looks for recordings or opens WAVs. It validates exact
 counts, ID and normalized-text uniqueness across all splits, and complete
 dictionary spelling coverage per split. Use natural English sentences with
 letters, spaces, apostrophes and ordinary punctuation; spell out numbers.
+Use portable IDs (ASCII letters, digits, underscores or hyphens, 1–80
+characters); reserved Windows device basenames CON, PRN, AUX, NUL,
+COM0–COM9 and LPT0–LPT9 are rejected case-insensitively.
 Optional --prior prior.tsv is **already authorized text-only** metadata;
 never open prior locked evaluation data to populate it. Omitting prior
 metadata is not evidence of no corpus overlap. A lexical Jaccard similarity

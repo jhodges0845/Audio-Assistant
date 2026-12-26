@@ -90,6 +90,20 @@ class CollectionPlanTests(unittest.TestCase):
         self.assertEqual(exc.exception.counts["fit"]["fully_covered_prompts"], 59)
         self.assertEqual(exc.exception.counts["diagnostic"]["fully_covered_prompts"], 72)
 
+    def test_portable_recording_ids(self):
+        for name in ["CON", "PRN", "AUX", "NUL",
+                     *[f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(10)]]:
+            for variant in (name, name.lower(), name.title()):
+                self.lines["fit"][0] = f"{variant}\tFixture wordaa."
+                with self.subTest(identifier=variant), self.assertRaises(ValueError):
+                    self.build()
+        for name in ("CON1", "NUL-x", "com10", "LPT10", "aux_", "prn_1"):
+            self.lines["fit"][0] = f"{name}\tFixture wordaa."
+            with self.subTest(identifier=name):
+                drafts, _ = self.build()
+                self.assertEqual(drafts["training/deep-to-bright.json"]["training"][0]["source"],
+                                 f"recordings/deep/{name}.wav")
+
     def test_near_duplicate_flag_no_substitution(self):
         common = "the quick brown fox jumps over a lazy green"
         self.lines["fit"][0] = f"p000\t{common} dog."

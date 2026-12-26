@@ -17,15 +17,15 @@ def read_lines(path, limit):
     return data.decode('utf-8').splitlines()
 
 
-def audit(metadata, vocabulary):
+def audit_lines(metadata, vocabulary):
     words = set()
-    for line in read_lines(vocabulary, 8 * 1024 * 1024):
+    for line in vocabulary:
         if not re.fullmatch("[a-z']{1,128}", line.lower()):
             raise ValueError
         words.add(line.lower())
     ids, texts = set(), set()
     total = known = complete = 0
-    for line in read_lines(metadata, 1024 * 1024):
+    for line in metadata:
         identifier, text = line.split('\t')
         identifier = unicodedata.normalize('NFKC', identifier).strip().casefold()
         tokens = re.findall("[a-z']+", text.lower())
@@ -42,6 +42,11 @@ def audit(metadata, vocabulary):
         complete += hits == len(tokens)
     return dict(prompts=len(ids), known_occurrences=known,
                 unknown_occurrences=total-known, fully_covered_prompts=complete)
+
+
+def audit(metadata, vocabulary):
+    return audit_lines(read_lines(metadata, 1024 * 1024),
+                       read_lines(vocabulary, 8 * 1024 * 1024))
 
 
 if __name__ == '__main__':

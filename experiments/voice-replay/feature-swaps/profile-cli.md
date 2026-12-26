@@ -98,3 +98,63 @@ semantic duplicates, or isolate source-only inference by itself. An editable
 receipt and its editable hash are not trustworthy timestamps or independent
 proof of consent, speaker identity, transcript accuracy, independence or an
 untouched split. Keep all inputs and both hashes private.
+
+
+## Prepare a local collection draft (text only, no recording access)
+
+For a future independently authorized pair, first author and assign distinct
+prompts **before any recording or fitting**. The current collection recipe is
+60 fit, 72 diagnostic and 48 final prompts. Supply three locally stored UTF-8
+headerless ID-tab-text lists and the intended aligner's lowercase ASCII
+apostrophe vocabulary (as used by lexical_coverage.py):
+
+~~~sh
+python collection_plan.py --fit fit.tsv --diagnostic diagnosis.tsv --final final.tsv --vocabulary words.txt --provenance opaque-plan-id --output private-draft
+~~~
+
+The utility uses only Python's standard library. It reads only the specified
+text metadata, never looks for recordings or opens WAVs. It validates exact
+counts, ID and normalized-text uniqueness across all splits, and complete
+dictionary spelling coverage per split. Use natural English sentences with
+letters, spaces, apostrophes and ordinary punctuation; spell out numbers.
+Use portable IDs (ASCII letters, digits, underscores or hyphens, 1–80
+characters); reserved Windows device basenames CON, PRN, AUX, NUL,
+COM0–COM9 and LPT0–LPT9 are rejected case-insensitively.
+Optional --prior prior.tsv is **already authorized text-only** metadata;
+never open prior locked evaluation data to populate it. Omitting prior
+metadata is not evidence of no corpus overlap. A lexical Jaccard similarity
+of at least 0.8 flags possible near-duplicates (first 1,000 flag pairs kept
+privately; total counted). Review flags before freezing a collection plan;
+no automatic removal, role swapping or split reallocation is performed.
+Dictionary and lexical checks do not establish semantic independence,
+actual transcript accuracy, or later acoustic alignment eligibility.
+
+Use a new destination inside access-controlled private storage. The complete
+bundle appears under private-draft/plan only after all files are staged;
+an existing destination is refused. Under training/ are two
+paired-training-v1 drafts with corresponding fit paths and the same final
+reservation ID/text list, but no diagnostic or final audio paths. Under
+diagnostic/ are separate paired-diagnostic-plan-v1 bookkeeping drafts,
+not accepted by the trainer or final preflight. Under custodian/ are separate
+paired-reserved-v1 drafts; move them to the independent final custodian's
+access-controlled storage before collecting. Each relative WAV path is a
+placeholder relative to its manifest directory, for example
+recordings/deep/prompt-id.wav. The roles are fixed placeholders, not
+identity claims. Deep-to-bright and bright-to-deep draft paths swap exactly.
+Directory layout alone does not enforce access separation.
+
+**Every file is an unauthorized draft (authorization:false)**, even the
+receipt. Neither the trainer nor final preflight can use these drafts as
+authorized manifests. The utility cannot grant consent or collect a voice.
+Privately review near-duplicate flags and any prior overlap, independently
+retain the exact plan/receipt and draft hashes before collecting, and keep
+the final recordings away from model development. Only actual consenting
+participants' scope-specific rights, later transcript review, immutable
+role/file/PCM binding, and a separate operator/custodian attestation can
+turn these drafts into usable manifests. Never set authorization:true merely
+because this utility succeeds. Receipt hashes identify the local draft
+bytes and text commitments; they are not proof of consent, independence,
+trusted time, an immutable recording, or conversion quality. Keep the
+whole package private and out of Git, CI, logs and shared storage. The
+command prints counts only, not prompt text, identifiers, paths or hashes.
+No audio, profile or quality gate is evaluated or changed.

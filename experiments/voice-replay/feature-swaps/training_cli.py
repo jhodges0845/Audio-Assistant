@@ -9,6 +9,7 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 from experimental_adapter import read_doc, validate
+from manifest_metadata import entry_commitment, key
 from profile_cli import check, DIRECTIONS, VERSION
 from safe_io import pcm16, publish
 from trajectory import acoustic, FS, pitch_center, carrier, features
@@ -16,14 +17,6 @@ from trajectory_fit import fit_profile
 
 MAX_PAIRS = 480
 MAX_SAMPLES = 51_000_000
-
-def key(s):
-    if type(s) is not str or len(s) > 1000:
-        raise ValueError("invalid text")
-    k = " ".join(re.findall(r"\w+", s.casefold()))
-    if not k:
-        raise ValueError("empty text")
-    return k
 
 def align(a, b):
     """Same costs, tie order and traceback as r17/dtw.c; vectorized diagonals."""
@@ -58,12 +51,6 @@ def rows(y,t,ratio,cutoff):
     dest=align(acoustic.features(y,FS),acoustic.features(t,FS))
     active=level>-34
     return frame[active],context[active],(dest-be)[active].clip(-20,20)
-
-def entry_commitment(id_, text):
-    payload = json.dumps([id_, key(text)], ensure_ascii=False,
-                         separators=(",", ":")).encode()
-    return hashlib.sha256(payload).hexdigest()
-
 
 def read_training(path, direction, authorized):
     if authorized is not True:

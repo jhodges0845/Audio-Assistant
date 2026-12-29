@@ -165,3 +165,133 @@ class TrainingTests(unittest.TestCase):
             render_model(src,validate(got),direct)
             self.assertEqual(out.read_bytes(),direct.read_bytes())
             self.assertTrue(wavfile.read(out)[1].any())
+
+
+class PreflightSnapshotTests(unittest.TestCase):
+    """Exercise the receipt boundary with non-speech PCM and a stub profile check."""
+
+    def setUp(self):
+        import hashlib
+        from manifest_metadata import entry_commitment
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.profile = self.root / "numeric.json"
+        self.profile.write_bytes(b"{}")
+        self.envelope = self.root / "authorized.json"
+        self.envelope.write_text(json.dumps({"profile": {}, "provenance": "fixture"}))
+        self.reserved = self.root / "reserved.json"
+        self.items = [
+            dict(id=f"held-{i}", source=f"left-{i}.wav", target=f"right-{i}.wav",
+                 source_text=f"synthetic phrase {i}", target_text=f"synthetic phrase {i}")
+            for i in range(2)]
+        self.doc = dict(version="paired-reserved-v1", direction="deep-to-bright",
+                        authorization=True, reserved=self.items)
+        self.save()
+        for i, item in enumerate(self.items):
+            for j, role in enumerate(("source", "target")):
+                self.write_pcm(item[role], i * 2 + j + 1)
+        self.receipt = self.root / "receipt.json"
+        digest = lambda b: hashlib.sha256(b).hexdigest()
+        raw = dict(version="paired-split-receipt-v1", direction="deep-to-bright",
+                   authorization="operator attested; not verified", training_pairs=2,
+                   profile_sha256=digest(b"{}"), provenance_sha256=digest(b"fixture"),
+                   training_entries=[digest(b"train-a"), digest(b"train-b")],
+                   reserved_entries=sorted(entry_commitment(i["id"], i["source_text"])
+                                           for i in self.items),
+                   training_pcm_sha256=[[digest(bytes([x])) for x in range(a, a+2)]
+                                        for a in (10, 12)])
+        self.receipt.write_text(json.dumps(raw))
+        self.pin = digest(self.receipt.read_bytes())
+
+    def save(self):
+        self.reserved.write_text(json.dumps(self.doc))
+
+    def write_pcm(self, name, value):
+        import wave
+        import struct
+        raw = struct.pack("<h", value) * 640
+        with wave.open(str(self.root / name), "wb") as out:
+            out.setparams((1, 2, 16000, 0, "NONE", ""))
+            out.writeframes(raw)
+        return raw
+
+    def run_preflight(self, pinned=None):
+        from evaluation_preflight import preflight
+        from unittest.mock import patch
+        with patch("evaluation_preflight.check"):
+            return preflight(self.receipt, self.pin, self.profile, self.envelope,
+                             self.reserved, pinned)
+
+    def test_snapshot_binding_and_replay(self):
+        import hashlib
+        import struct
+        from manifest_metadata import entry_commitment
+        digest = lambda b: hashlib.sha256(b).hexdigest()
+        first = self.run_preflight()
+        self.assertEqual(first["version"], "paired-preflight-v2")
+        self.assertEqual(first["reserved_manifest_sha256"], digest(self.reserved.read_bytes()))
+        expected = [dict(entry_sha256=entry_commitment(item["id"], item["source_text"]),
+                         source_pcm_sha256=digest(struct.pack("<h", 2*i+1)*640),
+                         target_pcm_sha256=digest(struct.pack("<h", 2*i+2)*640))
+                    for i, item in enumerate(self.items)]
+        self.assertEqual(first["reserved_inventory"], expected)
+        snapshot = {key: first[key] for key in ("reserved_manifest_sha256", "reserved_inventory")}
+        pin = digest(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("ascii"))
+        self.assertEqual(first["reserved_snapshot_sha256"], pin)
+        self.assertEqual(self.run_preflight(pin), first)
+        for item in self.items:
+            for field in ("source", "target", "source_text", "target_text", "id"):
+                self.assertNotIn(item[field], json.dumps(first))
+        self.write_pcm(self.items[0]["target"], 7)
+        second = self.run_preflight()
+        self.assertEqual(second["reserved_manifest_sha256"], first["reserved_manifest_sha256"])
+        self.assertNotEqual(second["reserved_snapshot_sha256"], pin)
+        self.assertNotEqual(second["reserved_inventory"], expected)
+        with self.assertRaisesRegex(ValueError, "reserved snapshot hash mismatch"):
+            self.run_preflight(pin)
+        self.write_pcm(self.items[0]["target"], 2)
+        self.assertEqual(self.run_preflight(pin), first)
+
+    def test_snapshot_order_and_manifest_bytes(self):
+        first = self.run_preflight()
+        pin = first["reserved_snapshot_sha256"]
+        self.items.reverse()
+        self.save()
+        reordered = self.run_preflight()
+        self.assertEqual(reordered["reserved_inventory"], first["reserved_inventory"][::-1])
+        self.assertNotEqual(reordered["reserved_snapshot_sha256"], pin)
+        with self.assertRaisesRegex(ValueError, "reserved snapshot hash mismatch"):
+            self.run_preflight(pin)
+        self.items.reverse()
+        self.save()
+        self.reserved.write_bytes(self.reserved.read_bytes()+b" ")
+        changed = self.run_preflight()
+        self.assertEqual(changed["reserved_inventory"], first["reserved_inventory"])
+        self.assertNotEqual(changed["reserved_snapshot_sha256"], pin)
+        with self.assertRaisesRegex(ValueError, "reserved snapshot hash mismatch"):
+            self.run_preflight(pin)
+
+    def test_snapshot_failure_gates(self):
+        from unittest.mock import patch
+        with patch("evaluation_preflight.pcm16") as audio:
+            with self.assertRaisesRegex(ValueError, "invalid reserved snapshot hash"):
+                self.run_preflight("not-a-hash")
+            self.reserved.write_bytes(b" "*8_000_001)
+            with self.assertRaisesRegex(ValueError, "profile too large"):
+                self.run_preflight()
+            self.save()
+            self.doc["authorization"] = False
+            self.save()
+            with self.assertRaisesRegex(ValueError, "invalid reserved manifest"):
+                self.run_preflight()
+            audio.assert_not_called()
+        self.doc["authorization"] = True
+        self.save()
+        self.write_pcm(self.items[0]["source"], 2)
+        with self.assertRaisesRegex(ValueError, "overlap, duplicate or silent PCM"):
+            self.run_preflight()
+        self.write_pcm(self.items[0]["source"], 1)
+        (self.root / self.items[0]["source"]).write_bytes(b" "*970001)
+        with self.assertRaisesRegex(ValueError, "oversize WAV"):
+            self.run_preflight()

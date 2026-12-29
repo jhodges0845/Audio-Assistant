@@ -58,7 +58,10 @@ def verify_receipt(raw, expected):
     return doc
 
 
-def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path):
+def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path,
+              expected_snapshot=None):
+    if expected_snapshot is not None:
+        require(hex_digest(expected_snapshot), "invalid reserved snapshot hash")
     receipt = verify_receipt(bounded_bytes(receipt_path), expected)
     raw = bounded_bytes(raw_profile_path)
     require(digest(raw) == receipt["profile_sha256"], "numeric profile hash mismatch")
@@ -67,7 +70,8 @@ def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_
     require(envelope["profile"] == profile
             and digest(envelope["provenance"].encode()) == receipt["provenance_sha256"],
             "authorized profile/provenance mismatch")
-    doc = read_doc(reserved_path)
+    reserved_raw = bounded_bytes(reserved_path)
+    doc = decode_doc(reserved_raw)
     require(type(doc) is dict and set(doc) == {"version", "direction", "authorization", "reserved"}
             and doc["version"] == "paired-reserved-v1"
             and doc["direction"] == receipt["direction"]
@@ -95,7 +99,9 @@ def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_
     # Only now may the evaluator open reserved recordings.
     seen = {h for pair in receipt["training_pcm_sha256"] for h in pair}
     root, total = Path(reserved_path).resolve().parent, 0
-    for item in items:
+    inventory = []
+    for item, commitment in zip(items, commitments):
+        record = {"entry_sha256": commitment}
         for field in ("source", "target"):
             path = (root / item[field]).resolve()
             require(path.is_relative_to(root) and path.is_file(), "expected local WAV")
@@ -103,11 +109,20 @@ def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_
             h = digest(pcm.tobytes())
             require(h not in seen and pcm.any(), "overlap, duplicate or silent PCM")
             seen.add(h)
+            record[field + "_pcm_sha256"] = h
             total += len(pcm)
             require(total <= MAX_SAMPLES, "reserved sample budget exceeded")
-    return {"version": "paired-preflight-v1", "receipt_sha256": expected,
+        inventory.append(record)
+    snapshot = {"reserved_manifest_sha256": digest(reserved_raw),
+                "reserved_inventory": inventory}
+    snapshot_hash = digest(json.dumps(snapshot, sort_keys=True,
+                                      separators=(",", ":")).encode("ascii"))
+    if expected_snapshot is not None:
+        require(snapshot_hash == expected_snapshot, "reserved snapshot hash mismatch")
+    return {"version": "paired-preflight-v2", "receipt_sha256": expected,
             "profile_sha256": receipt["profile_sha256"], "direction": receipt["direction"],
-            "reserved_pairs": len(items), "verified": "local snapshots only; no evaluation"}
+            "reserved_pairs": len(items), **snapshot, "reserved_snapshot_sha256": snapshot_hash,
+            "verified": "local snapshots only; no evaluation"}
 
 
 def main():
@@ -115,8 +130,10 @@ def main():
     for field in ("receipt", "profile", "envelope", "reserved"):
         p.add_argument(field, type=Path)
     p.add_argument("--receipt-sha256", required=True)
+    p.add_argument("--reserved-snapshot-sha256", help="independently pinned candidate snapshot")
     a = p.parse_args()
-    print(json.dumps(preflight(a.receipt, a.receipt_sha256, a.profile, a.envelope, a.reserved)))
+    print(json.dumps(preflight(a.receipt, a.receipt_sha256, a.profile, a.envelope, a.reserved,
+                               a.reserved_snapshot_sha256)))
 
 
 if __name__ == "__main__":

@@ -91,13 +91,25 @@ The preflight checks the pinned receipt bytes, numeric profile bytes,
 authorized envelope semantics and provenance, exact reserved set, local
 bounded PCM, and no exact PCM overlaps (including repeats inside the
 reserved split). It opens reserved recordings only after all metadata,
-profile and split checks pass. The output is an inspection result, not a
-render or quality score. Run evaluation from those same verified snapshots;
-the tool does not prevent later file modification, bind code versions, verify
-semantic duplicates, or isolate source-only inference by itself. An editable
+profile and split checks pass. The v2 output includes the SHA256 of the exact parsed reserved manifest and
+the ordered reserved inventory, each row containing the ID/text entry
+commitment and source/target decoded little-endian PCM16 SHA256 hashes. The
+inventory comes from the same bytes already checked for overlap and sample
+limits, without reopening any file. The reserved snapshot hash is the SHA256
+of compact, key-sorted ASCII JSON with exactly the fields
+`reserved_manifest_sha256` and `reserved_inventory`. It differentiates changed
+PCM, order, and manifest bytes. Retain this result independently and
+privately before evaluation; repeat preflight with
+`--reserved-snapshot-sha256 YOUR_PINNED_SNAPSHOT` to reject changed snapshots.
+This is an inspection result, not a render or quality score. Run evaluation
+from those same verified snapshots; the tool does not prevent later file
+modification, bind code versions, verify semantic duplicates, or isolate
+source-only inference by itself. An editable
 receipt and its editable hash are not trustworthy timestamps or independent
 proof of consent, speaker identity, transcript accuracy, independence or an
-untouched split. Keep all inputs and both hashes private.
+untouched split. No paths, transcripts, or recordings are included in this
+report, but fingerprints may disclose matches to known inputs and do not
+establish anonymity. Keep all inputs, receipts, inventories and hashes private.
 
 
 ## Prepare a local collection draft (text only, no recording access)

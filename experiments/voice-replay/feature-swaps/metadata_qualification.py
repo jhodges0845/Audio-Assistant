@@ -175,3 +175,51 @@ def screen(lines, provenance, raw_receipt, expected_sha256, required_sources):
             "screened_prompts": len(candidate), "history_prompt_rows": len(prior),
             "history_source_count": len(sources), "authorization": False,
             "status": "metadata predicates passed; external evidence and rights not independently verified"}
+
+
+
+def screen_independent_pairs(pairs, required_sources):
+    """Screen exactly two 60/72/48 pairs with a common reviewed history.
+
+    Each pair supplies lines, provenance, raw_receipt, and an independently
+    obtained expected_sha256. Both pinned receipts must commit to exactly
+    the same historical review, sources, and actor commitments. This
+    detects four-actor and cross-pair text overlap, not actual identity,
+    authorization, acoustic freshness or semantic/phonetic independence.
+    """
+    fields = ("lines", "provenance", "raw_receipt", "expected_sha256")
+    require(type(pairs) in (tuple, list) and len(pairs) == 2
+            and all(exact_fields(pair, fields) for pair in pairs),
+            "expected two independently pinned metadata receipts")
+    results = [screen(pair["lines"], pair["provenance"], pair["raw_receipt"],
+                      pair["expected_sha256"], required_sources) for pair in pairs]
+    # Each receipt already passed the strict individual schema and digest.
+    # Decode exactly those bytes, with the same duplicate-field checks.
+    docs = [json.loads(pair["raw_receipt"].decode("utf-8"),
+                       object_pairs_hook=no_duplicate_keys,
+                       parse_constant=invalid_constant) for pair in pairs]
+    shared = ("history_review_evidence_sha256", "history_sources",
+              "prior_actor_sha256")
+    require(all(docs[0][k] == docs[1][k] for k in shared),
+            "incompatible reviewed history commitments")
+    actors = [doc["voice_use_evidence"][role]["actor_sha256"]
+              for doc in docs for role in ("deep", "bright")]
+    require(len(set(actors)) == 4, "cross-pair actor reuse")
+    rows = [[row for name in SIZES
+             for row in parse_rows(pair["lines"][name], SIZES[name])]
+            for pair in pairs]
+    first = [(fp, set(fp["lexical_tokens_sha256"]))
+             for fp in (prompt_fingerprint(row["text"]) for row in rows[0])]
+    for row in rows[1]:
+        fp = prompt_fingerprint(row["text"])
+        token_set = set(fp["lexical_tokens_sha256"])
+        require(not any(conflict(fp, other, token_set, other_set)
+                        for other, other_set in first),
+                "cross-pair exact or near prompt duplicate")
+    return {"version": "paired-independent-metadata-screen-v1",
+            "review_sha256": [r["review_sha256"] for r in results],
+            "candidate_sha256": [r["candidate_sha256"] for r in results],
+            "screened_pairs": 2, "screened_prompts": sum(map(len, rows)),
+            "distinct_actor_commitments": len(set(actors)),
+            "authorization": False,
+            "status": "metadata predicates passed; external evidence and rights not independently verified"}

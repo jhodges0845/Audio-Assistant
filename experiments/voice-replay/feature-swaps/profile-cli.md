@@ -112,6 +112,52 @@ report, but fingerprints may disclose matches to known inputs and do not
 establish anonymity. Keep all inputs, receipts, inventories and hashes private.
 
 
+## Prospective diagnostic boundary (research API only)
+
+The prospective diagnostic component is not a command-line scorer or a final
+evaluation runner. Before any future authorized use an independent custodian
+must pin a private `paired-diagnostic-policy-v1` JSON receipt covering
+direction, exact numeric profile SHA256, ordered 72-diagnostic and 48-final
+preflight inventories with disjoint entry/PCM commitments, their
+receipt/manifest/snapshot hashes,
+and an explicitly named metric schema. The policy contains no authorization
+or default metric thresholds. Hash inequality only establishes distinct committed
+entry/PCM bytes; it does not establish distinct normalized prompts or actors.
+The existing preflight receipt is phase-agnostic: calling a commitment
+"diagnostic" does not qualify its role. Independently reviewed split/role,
+source rights, and actual code/environment commitments remain unverified.
+The existing collection draft does not produce an authorized diagnostic
+receipt. A phase-specific training receipt must be
+independently reviewed and pinned; do not repurpose a final receipt.
+
+`run_diagnostic` refuses every phase other than diagnostic before calling
+the loader. It supplies only the diagnostic receipt, snapshot and manifest
+hashes to an opt-in loader. `load_verified_snapshot` is a separate API, not
+a CLI change; it checks the independently pinned manifest bytes before
+opening PCM, then returns the exact decoded immutable PCM bytes, ordered
+commitments and numeric profile bytes from the verified preflight. The
+ordinary preflight still returns its prior report only. The runner checks
+the complete ordered panel against the policy before rendering any source.
+Its render callback receives only source PCM and numeric profile bytes.
+All source renders must complete and pass length and total sample bounds
+before any score callback receives a target; an invalid late render prevents
+the entire scoring phase. The outputs are immutable PCM bytes, bounded by
+the already validated source lengths. The callbacks are not hostile-code
+isolated processes; use independent custody and trusted implementation/version
+pins separately. File modification and incorrect real speaker identity
+cannot be ruled out by a matching hash.
+
+Invalid, missing, overlapping or reordered commitments/bytes and
+missing/nonfinite metric rows fail closed. The diagnostic result is a
+private complete-panel mean report, not a model comparison, final test,
+permission, validated speaker identity, naturalness or promotion gate.
+A separate frozen baseline, metric and acceptance protocol and independently
+authorized final evaluator are still required before quality claims. Do not
+invoke the API on real recordings without separate verified rights,
+complete historical exclusions, acoustic eligibility and custody. No
+recording, profile, path, text, or fingerprint from real data belongs in Git.
+
+
 ## Prepare a local collection draft (text only, no recording access)
 
 For a future independently authorized pair, first author and assign distinct

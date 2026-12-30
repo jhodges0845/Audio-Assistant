@@ -1,0 +1,187 @@
+"""Diagnostic-only prospective snapshot execution. Private metadata, not authorization.
+
+The renderer receives only immutable source PCM and numeric profile bytes.
+This Python callback boundary is not a sandbox or independent-process isolation.
+No final execution, quality threshold, model selection, file access or promotion.
+Hash inequality proves only distinct committed entries/PCM bytes, not distinct
+normalized prompts, actors or verified diagnostic roles. The existing preflight
+receipt is phase-agnostic. External split/role/custody and code/environment
+qualification remain required; the policy's labels do not supply that evidence.
+"""
+import hashlib
+import json
+import math
+import re
+from statistics import fmean
+
+DIRECTIONS = ("deep-to-bright", "bright-to-deep")
+SIZES = {"diagnostic": 72, "final": 48}
+# Match the existing preflight PCM bounds (16 kHz mono signed little-endian PCM16).
+MIN_BYTES, MAX_BYTES, MAX_TOTAL_BYTES = 1280, 960000, 102000000
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def exact(value, fields):
+    return type(value) is dict and set(value) == set(fields)
+
+
+def hex_digest(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def unique_object(rows):
+    obj = dict(rows)
+    require(len(obj) == len(rows), "duplicate policy field")
+    return obj
+
+
+def invalid_constant(_):
+    raise ValueError("nonfinite policy token")
+
+
+def inventory_commitment(manifest_sha256, inventory):
+    return digest(json.dumps({"reserved_manifest_sha256": manifest_sha256,
+                              "reserved_inventory": inventory},
+                             sort_keys=True, separators=(",", ":")).encode("ascii"))
+
+
+def validate_policy(raw, expected):
+    require(type(raw) is bytes and 0 < len(raw) <= 128000 and hex_digest(expected)
+            and digest(raw) == expected, "policy hash mismatch")
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                     parse_constant=invalid_constant)
+    require(exact(doc, ("version", "direction", "profile_sha256", "diagnostic", "final", "metrics"))
+            and doc["version"] == "paired-diagnostic-policy-v1"
+            and doc["direction"] in DIRECTIONS and hex_digest(doc["profile_sha256"]),
+            "invalid diagnostic policy")
+    metrics = doc["metrics"]
+    require(type(metrics) is list and 1 <= len(metrics) <= 16
+            and all(type(m) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", m) for m in metrics)
+            and len(set(metrics)) == len(metrics), "invalid metric contract")
+    entries, pcm, receipts, manifests, snapshots = set(), set(), set(), set(), set()
+    for phase, count in SIZES.items():
+        split = doc[phase]
+        require(exact(split, ("receipt_sha256", "reserved_manifest_sha256",
+                              "reserved_inventory", "reserved_snapshot_sha256")),
+                "invalid phase commitment")
+        for field, seen in (("receipt_sha256", receipts), ("reserved_manifest_sha256", manifests),
+                            ("reserved_snapshot_sha256", snapshots)):
+            h = split[field]
+            require(hex_digest(h) and h not in seen, "duplicate or invalid phase digest")
+            seen.add(h)
+        inventory = split["reserved_inventory"]
+        require(type(inventory) is list and len(inventory) == count, "invalid phase size")
+        for row in inventory:
+            require(exact(row, ("entry_sha256", "source_pcm_sha256", "target_pcm_sha256")),
+                    "invalid phase row")
+            entry = row["entry_sha256"]
+            require(hex_digest(entry) and entry not in entries, "overlapping entry commitments")
+            entries.add(entry)
+            for role in ("source_pcm_sha256", "target_pcm_sha256"):
+                h = row[role]
+                require(hex_digest(h) and h not in pcm, "overlapping PCM commitments")
+                pcm.add(h)
+        require(inventory_commitment(split["reserved_manifest_sha256"], inventory)
+                == split["reserved_snapshot_sha256"], "phase inventory hash mismatch")
+    return doc
+
+
+def valid_pcm(raw):
+    return (type(raw) is bytes and MIN_BYTES <= len(raw) <= MAX_BYTES
+            and len(raw) % 2 == 0 and any(raw))
+
+
+def finite_number(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
+def run_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, render_source, score_pair):
+    """Execute an externally pinned *diagnostic* panel, not a final gate.
+
+    load_snapshot(receipt_sha256, snapshot_sha256, manifest_sha256) must call the separately
+    authorized preflight snapshot loader. It returns (report, profile_bytes,
+    tuple of (entry_sha256, source_pcm_bytes, target_pcm_bytes)).
+    render_source(source_pcm_bytes, profile_bytes) returns PCM16 bytes.
+    score_pair(source_pcm_bytes, rendered_pcm_bytes, target_pcm_bytes) returns
+    exactly the finite numeric metric keys pinned in the policy. All source
+    renders complete and pass the byte/length checks before the first score
+    callback sees a target. No threshold is interpreted here; means summarize
+    the full diagnostic panel only.
+    """
+    require(type(phase) is str and phase == "diagnostic", "only diagnostic phase is implemented")
+    policy = validate_policy(policy_raw, policy_sha256)
+    split = policy["diagnostic"]
+    result = load_snapshot(split["receipt_sha256"], split["reserved_snapshot_sha256"],
+                           split["reserved_manifest_sha256"])
+    require(type(result) is tuple and len(result) == 3, "invalid loader result")
+    report, profile, pairs = result
+    require(exact(report, ("version", "receipt_sha256", "profile_sha256", "direction",
+                           "reserved_pairs", "reserved_manifest_sha256", "reserved_inventory",
+                           "reserved_snapshot_sha256", "verified"))
+            and report["version"] == "paired-preflight-v2"
+            and report["verified"] == "local snapshots only; no evaluation"
+            and report["direction"] == policy["direction"]
+            and type(report["reserved_pairs"]) is int
+            and report["reserved_pairs"] == SIZES["diagnostic"]
+            and report["profile_sha256"] == policy["profile_sha256"]
+            and all(report[k] == v for k, v in split.items()), "diagnostic report mismatch")
+    require(type(profile) is bytes and 0 < len(profile) <= 8000000
+            and digest(profile) == policy["profile_sha256"],
+            "diagnostic profile mismatch")
+    require(type(pairs) is tuple and len(pairs) == SIZES["diagnostic"],
+            "diagnostic pair count mismatch")
+    total, source_total = 0, 0
+    for pair, row in zip(pairs, split["reserved_inventory"]):
+        require(type(pair) is tuple and len(pair) == 3, "invalid immutable pair")
+        entry, source, target = pair
+        require(type(entry) is str and entry == row["entry_sha256"]
+                and valid_pcm(source) and valid_pcm(target)
+                and digest(source) == row["source_pcm_sha256"]
+                and digest(target) == row["target_pcm_sha256"], "diagnostic pair mismatch")
+        source_total += len(source)
+        total += len(source) + len(target)
+        require(total <= MAX_TOTAL_BYTES, "diagnostic sample budget exceeded")
+    # Render the complete validated source panel before any scoring callback
+    # receives a target. A later render cannot get feedback from an earlier score.
+    outputs, output_total = [], 0
+    for pair in pairs:
+        source = pair[1]
+        rendered = render_source(source, profile)
+        require(valid_pcm(rendered) and len(rendered) == len(source), "invalid diagnostic render")
+        output_total += len(rendered)
+        require(output_total <= source_total, "diagnostic render budget exceeded")
+        outputs.append(rendered)
+    require(output_total == source_total, "diagnostic render length mismatch")
+    outputs = tuple(outputs)
+    names = tuple(policy["metrics"])
+    values = {name: [] for name in names}
+    for (_, source, target), rendered in zip(pairs, outputs):
+        row = score_pair(source, rendered, target)
+        require(exact(row, names)
+                and all(finite_number(v) for v in row.values()),
+                "invalid diagnostic metrics")
+        for name in names:
+            values[name].append(row[name])
+    try:
+        means = {name: fmean(values[name]) for name in names}
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("invalid diagnostic means") from exc
+    require(all(math.isfinite(v) for v in means.values()), "invalid diagnostic means")
+    return {"version": "paired-diagnostic-execution-v1", "policy_sha256": policy_sha256,
+            "receipt_sha256": split["receipt_sha256"], "profile_sha256": policy["profile_sha256"],
+            "snapshot_sha256": split["reserved_snapshot_sha256"], "direction": policy["direction"],
+            "diagnostic_pairs": SIZES["diagnostic"], "metric_means": means,
+            "authorization": False, "status": "diagnostic summary only; no acceptance or final access"}

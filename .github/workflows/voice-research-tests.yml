@@ -57,4 +57,4 @@ jobs:
       - run: >-
           python -m pip install --only-binary=:all: numpy==2.3.5 scipy==1.17.0 praat-parselmouth==0.4.7 scikit-learn==1.8.0
       - name: Source-only CLI and atomic publication (synthetic fixtures)
-        run: python -m unittest -v test_experimental_adapter.AdapterTests.test_cli_both_directions test_safe_io test_training_cli test_collection_plan test_metadata_qualification
+        run: python -m unittest -v test_experimental_adapter.AdapterTests test_safe_io test_training_cli test_collection_plan test_metadata_qualification

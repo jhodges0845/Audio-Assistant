@@ -60,6 +60,25 @@ def verify_receipt(raw, expected):
 
 def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path,
               expected_snapshot=None):
+    return _preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path,
+                      expected_snapshot, capture=False, expected_manifest=None)
+
+
+def load_verified_snapshot(receipt_path, expected, raw_profile_path, envelope_path,
+                           reserved_path, expected_snapshot, expected_manifest):
+    """Opt-in immutable local PCM snapshot. Requires an independently pinned digest.
+
+    The caller must enforce the phase and custody contract before calling.
+    This does not authorize evaluation or change the default CLI.
+    """
+    require(hex_digest(expected_snapshot), "invalid reserved snapshot hash")
+    require(hex_digest(expected_manifest), "invalid reserved manifest hash")
+    return _preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path,
+                      expected_snapshot, capture=True, expected_manifest=expected_manifest)
+
+
+def _preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_path,
+               expected_snapshot, capture, expected_manifest):
     if expected_snapshot is not None:
         require(hex_digest(expected_snapshot), "invalid reserved snapshot hash")
     receipt = verify_receipt(bounded_bytes(receipt_path), expected)
@@ -71,6 +90,8 @@ def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_
             and digest(envelope["provenance"].encode()) == receipt["provenance_sha256"],
             "authorized profile/provenance mismatch")
     reserved_raw = bounded_bytes(reserved_path)
+    if expected_manifest is not None:
+        require(digest(reserved_raw) == expected_manifest, "reserved manifest hash mismatch")
     doc = decode_doc(reserved_raw)
     require(type(doc) is dict and set(doc) == {"version", "direction", "authorization", "reserved"}
             and doc["version"] == "paired-reserved-v1"
@@ -99,30 +120,37 @@ def preflight(receipt_path, expected, raw_profile_path, envelope_path, reserved_
     # Only now may the evaluator open reserved recordings.
     seen = {h for pair in receipt["training_pcm_sha256"] for h in pair}
     root, total = Path(reserved_path).resolve().parent, 0
-    inventory = []
+    inventory, captured = [], []
     for item, commitment in zip(items, commitments):
+        pair = []
         record = {"entry_sha256": commitment}
         for field in ("source", "target"):
             path = (root / item[field]).resolve()
             require(path.is_relative_to(root) and path.is_file(), "expected local WAV")
             _, pcm = pcm16(path)
-            h = digest(pcm.tobytes())
+            pcm_raw = pcm.tobytes()
+            h = digest(pcm_raw)
             require(h not in seen and pcm.any(), "overlap, duplicate or silent PCM")
             seen.add(h)
             record[field + "_pcm_sha256"] = h
             total += len(pcm)
             require(total <= MAX_SAMPLES, "reserved sample budget exceeded")
+            if capture:
+                pair.append(pcm_raw)
         inventory.append(record)
+        if capture:
+            captured.append((commitment, *pair))
     snapshot = {"reserved_manifest_sha256": digest(reserved_raw),
                 "reserved_inventory": inventory}
     snapshot_hash = digest(json.dumps(snapshot, sort_keys=True,
                                       separators=(",", ":")).encode("ascii"))
     if expected_snapshot is not None:
         require(snapshot_hash == expected_snapshot, "reserved snapshot hash mismatch")
-    return {"version": "paired-preflight-v2", "receipt_sha256": expected,
+    report = {"version": "paired-preflight-v2", "receipt_sha256": expected,
             "profile_sha256": receipt["profile_sha256"], "direction": receipt["direction"],
             "reserved_pairs": len(items), **snapshot, "reserved_snapshot_sha256": snapshot_hash,
             "verified": "local snapshots only; no evaluation"}
+    return (report, raw, tuple(captured)) if capture else report
 
 
 def main():

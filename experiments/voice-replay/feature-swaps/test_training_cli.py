@@ -295,3 +295,212 @@ class PreflightSnapshotTests(unittest.TestCase):
         (self.root / self.items[0]["source"]).write_bytes(b" "*970001)
         with self.assertRaisesRegex(ValueError, "oversize WAV"):
             self.run_preflight()
+
+    def test_opt_in_snapshot_uses_same_bytes(self):
+        from evaluation_preflight import load_verified_snapshot
+        from unittest.mock import patch
+        import struct
+        first = self.run_preflight()
+        args = (self.receipt, self.pin, self.profile, self.envelope, self.reserved)
+        snapshot_pin = first["reserved_snapshot_sha256"]
+        manifest_pin = first["reserved_manifest_sha256"]
+        with patch("evaluation_preflight.check"):
+            result = load_verified_snapshot(*args, snapshot_pin, manifest_pin)
+        report, profile, pairs = result
+        self.assertEqual((report, profile), (first, b"{}"))
+        expected = tuple((record["entry_sha256"], struct.pack("<h", 2*i+1)*640,
+                          struct.pack("<h", 2*i+2)*640)
+                         for i, record in enumerate(first["reserved_inventory"]))
+        self.assertEqual(pairs, expected)
+        self.write_pcm(self.items[0]["source"], 7)
+        self.assertEqual(pairs, expected)
+        with patch("evaluation_preflight.check"), self.assertRaisesRegex(
+                ValueError, "reserved snapshot hash mismatch"):
+            load_verified_snapshot(*args, snapshot_pin, manifest_pin)
+        with patch("evaluation_preflight.pcm16") as audio, patch("evaluation_preflight.check"):
+            for pin, manifest in ((None, manifest_pin), (snapshot_pin, None),
+                                  (snapshot_pin, "0"*64)):
+                with self.assertRaises(ValueError):
+                    load_verified_snapshot(*args, pin, manifest)
+            audio.assert_not_called()
+
+
+class ProspectiveDiagnosticTests(unittest.TestCase):
+    """Synthetic non-speech byte fixtures only; callbacks are test doubles."""
+
+    def setUp(self):
+        import struct
+        from prospective_diagnostic import digest, inventory_commitment
+        self.digest = digest
+        self.inventory_commitment = inventory_commitment
+        self.profile = b"synthetic numeric profile fixture"
+        self.policy = dict(version="paired-diagnostic-policy-v1",
+                           direction="deep-to-bright",
+                           profile_sha256=digest(self.profile),
+                           metrics=["fixture_a", "fixture_b"])
+        for phase, n, start in (("diagnostic", 72, 1), ("final", 48, 1000)):
+            rows, pairs = [], []
+            for i in range(n):
+                entry = digest(f"synthetic-{phase}-{i}".encode())
+                source = struct.pack("<h", start+2*i)*640
+                target = struct.pack("<h", start+2*i+1)*640
+                rows.append(dict(entry_sha256=entry, source_pcm_sha256=digest(source),
+                                 target_pcm_sha256=digest(target)))
+                if phase == "diagnostic":
+                    pairs.append((entry, source, target))
+            split = dict(receipt_sha256=digest(f"receipt-{phase}".encode()),
+                         reserved_manifest_sha256=digest(f"manifest-{phase}".encode()),
+                         reserved_inventory=rows)
+            self.policy[phase] = split
+            self.rehash(phase)
+            if phase == "diagnostic":
+                self.pairs = tuple(pairs)
+        self.report = dict(version="paired-preflight-v2",
+                           profile_sha256=self.policy["profile_sha256"],
+                           direction=self.policy["direction"], reserved_pairs=72,
+                           verified="local snapshots only; no evaluation",
+                           **self.policy["diagnostic"])
+        self.result = (self.report, self.profile, self.pairs)
+
+    def rehash(self, phase):
+        split = self.policy[phase]
+        split["reserved_snapshot_sha256"] = self.inventory_commitment(
+            split["reserved_manifest_sha256"], split["reserved_inventory"])
+
+    def run_panel(self, loader, render, score, phase="diagnostic", raw=None, pin=None):
+        from prospective_diagnostic import run_diagnostic
+        if raw is None:
+            raw = json.dumps(self.policy).encode()
+        if pin is None:
+            pin = self.digest(raw)
+        return run_diagnostic(phase, raw, pin, loader, render, score)
+
+    def test_source_only_complete_diagnostic(self):
+        from unittest.mock import Mock
+        calls = []
+        def render(source, profile):
+            entry, expected_source, target = self.pairs[len(calls)]
+            self.assertEqual((source, profile), (expected_source, self.profile))
+            self.assertNotEqual(source, target)
+            calls.append("render")
+            return source
+        def score(source, output, target):
+            entry, expected_source, expected_target = self.pairs[len(calls)-72]
+            self.assertEqual((source, output, target), (expected_source, expected_source, expected_target))
+            self.assertEqual(calls[:72], ["render"]*72)
+            calls.append("score")
+            return {"fixture_a": len(calls)-72, "fixture_b": -2.0}
+        loader = Mock(return_value=self.result)
+        report = self.run_panel(loader, render, score)
+        split = self.policy["diagnostic"]
+        loader.assert_called_once_with(split["receipt_sha256"], split["reserved_snapshot_sha256"],
+                                       split["reserved_manifest_sha256"])
+        self.assertEqual(calls, ["render"]*72 + ["score"]*72)
+        self.assertEqual(report["metric_means"], {"fixture_a": 36.5, "fixture_b": -2.0})
+        self.assertFalse(report["authorization"])
+        self.assertEqual(report["diagnostic_pairs"], 72)
+        self.assertNotIn("reserved_inventory", report)
+
+    def test_policy_refuses_before_loading(self):
+        from unittest.mock import Mock
+        import copy
+        loader, render, score = Mock(), Mock(), Mock()
+        for phase, raw, pin in (("final", None, None), ("fit", None, None),
+                                ("diagnostic", b"{}", "0"*64),
+                                ("diagnostic", b"{}", None),
+                                ("diagnostic", b'{"x":1,"x":2}', None)):
+            with self.subTest(phase=phase, raw=raw), self.assertRaises(ValueError):
+                self.run_panel(loader, render, score, phase, raw, pin)
+        original = copy.deepcopy(self.policy)
+        for change in ("same entry", "cross role", "bad hash", "duplicate receipt",
+                       "wrong count", "missing metrics", "duplicate metrics"):
+            self.policy = copy.deepcopy(original)
+            final = self.policy["final"]
+            row = final["reserved_inventory"][0]
+            diagnostic = self.policy["diagnostic"]
+            if change == "same entry":
+                row["entry_sha256"] = diagnostic["reserved_inventory"][0]["entry_sha256"]
+                self.rehash("final")
+            elif change == "cross role":
+                row["source_pcm_sha256"] = diagnostic["reserved_inventory"][0]["target_pcm_sha256"]
+                self.rehash("final")
+            elif change == "bad hash":
+                final["reserved_snapshot_sha256"] = "0"*64
+            elif change == "duplicate receipt":
+                final["receipt_sha256"] = diagnostic["receipt_sha256"]
+            elif change == "wrong count":
+                final["reserved_inventory"].pop()
+                self.rehash("final")
+            elif change == "missing metrics":
+                del self.policy["metrics"]
+            else:
+                self.policy["metrics"] = ["fixture_a", "fixture_a"]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.run_panel(loader, render, score)
+        loader.assert_not_called()
+        render.assert_not_called()
+        score.assert_not_called()
+
+    def test_snapshot_refuses_before_rendering(self):
+        from unittest.mock import Mock
+        entry, source, target = self.pairs[0]
+        bad_reports = []
+        for field, value in (("receipt_sha256", self.policy["final"]["receipt_sha256"]),
+                             ("reserved_manifest_sha256", "0"*64),
+                             ("reserved_snapshot_sha256", "0"*64),
+                             ("profile_sha256", "0"*64),
+                             ("direction", "bright-to-deep"),
+                             ("reserved_pairs", 48),
+                             ("reserved_inventory", self.report["reserved_inventory"][::-1])):
+            bad_reports.append(dict(self.report, **{field: value}))
+        results = [(r, self.profile, self.pairs) for r in bad_reports]
+        results.extend((self.report, profile, pairs) for profile, pairs in (
+            (b"changed", self.pairs), (self.profile, self.pairs[::-1]),
+            (self.profile, self.pairs[:-1]), (self.profile, list(self.pairs)),
+            (self.profile, ((entry, target, source),)+self.pairs[1:]),
+            (self.profile, ((entry, source[:-2]+b"xx", target),)+self.pairs[1:]),
+            (self.profile, ((entry, bytearray(source), target),)+self.pairs[1:])))
+        for i, result in enumerate(results):
+            render, score = Mock(), Mock()
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.run_panel(Mock(return_value=result), render, score)
+            render.assert_not_called()
+            score.assert_not_called()
+
+    def test_invalid_callbacks_fail_closed(self):
+        from unittest.mock import Mock
+        source = self.pairs[0][1]
+        for wrong in (b"", b"\0"*len(source), source[:-2], bytearray(source)):
+            score = Mock()
+            with self.assertRaisesRegex(ValueError, "invalid diagnostic render"):
+                self.run_panel(Mock(return_value=self.result), Mock(return_value=wrong), score)
+            score.assert_not_called()
+        render = Mock(side_effect=[source]*71 + [b""])
+        score = Mock()
+        with self.assertRaisesRegex(ValueError, "invalid diagnostic render"):
+            self.run_panel(Mock(return_value=self.result), render, score)
+        self.assertEqual(render.call_count, 72)
+        score.assert_not_called()
+        for wrong in ({"fixture_a": 1}, {"fixture_a": 1, "fixture_b": 2, "extra": 3},
+                      {"fixture_a": True, "fixture_b": 2},
+                      {"fixture_a": float("nan"), "fixture_b": 2},
+                      {"fixture_a": 10**1000, "fixture_b": 2},
+                      {"fixture_a": 1, "fixture_b": float("inf")}):
+            render, score = Mock(return_value=source), Mock(return_value=wrong)
+            with self.assertRaisesRegex(ValueError, "invalid diagnostic metrics"):
+                self.run_panel(Mock(return_value=self.result), render, score)
+            self.assertEqual((render.call_count, score.call_count), (72, 1))
+
+    def test_snapshot_budget_and_aggregate_overflow(self):
+        from unittest.mock import Mock, patch
+        loader = Mock(return_value=self.result)
+        render, score = Mock(return_value=self.pairs[0][1]), Mock()
+        with patch("prospective_diagnostic.MAX_TOTAL_BYTES", 72*2560-1):
+            with self.assertRaisesRegex(ValueError, "diagnostic sample budget exceeded"):
+                self.run_panel(loader, render, score)
+        render.assert_not_called()
+        score.assert_not_called()
+        score = Mock(return_value={"fixture_a": 1e308, "fixture_b": 1e308})
+        with self.assertRaisesRegex(ValueError, "invalid diagnostic means"):
+            self.run_panel(loader, render, score)
+        self.assertEqual((render.call_count, score.call_count), (72, 72))

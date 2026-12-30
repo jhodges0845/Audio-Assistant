@@ -19,7 +19,7 @@ Create (record/import in an existing editor) -> Modify (reusable voice profiles)
 
 ## Voice conversion: decisions and Q1 readiness
 
-The March 31, 2027 target is a **repeatable, opt-in review workflow**, not a promise that a new voice is ready. [Issue #4](https://github.com/jhodges0845/Audio-Assistant-Prep/issues/4) tracks acceptance.
+The March 31, 2027 target is a **repeatable, opt-in review workflow**, not a promise that a new voice is ready. [Issue #4](https://github.com/jhodges0845/Audio-Assistant/issues/4) tracks acceptance.
 
 | Decision | Evidence and limit |
 | --- | --- |
@@ -29,7 +29,7 @@ The March 31, 2027 target is a **repeatable, opt-in review workflow**, not a pro
 | Do not promote either subsequent waveform change. | [Pulse shaping](../experiments/voice-replay/pulse-study/README.md) missed its harmonic and periodicity criteria. [Envelope warping](../experiments/voice-replay/warp-study/README.md) improved reverse envelope error but worsened voicing measures. Both selected bypass on validation: held-out replay of bypass is not evidence for a changed voice. |
 
 **By March 31:**
-1. **Technical workflow verified:** native Linux and Windows CI passed profile import, source-only rendering in both directions and no-overwrite checks ([#11](https://github.com/jhodges0845/Audio-Assistant-Prep/pull/11)–[#14](https://github.com/jhodges0845/Audio-Assistant-Prep/pull/14)). Bounded enrollment and reserved preflight also passed automated tests. These are workflow checks, not listening acceptance.
+1. **Technical workflow verified:** native Linux and Windows CI passed profile import, source-only rendering in both directions and no-overwrite checks ([#11](https://github.com/jhodges0845/Audio-Assistant/pull/11)–[#14](https://github.com/jhodges0845/Audio-Assistant/pull/14)). Bounded enrollment and reserved preflight also passed automated tests. These are workflow checks, not listening acceptance.
 2. Before advancing a new conversion, freeze the validation criteria and reserve unseen texts. Check both directions against bypass and report regressions alongside gains. Before claiming generalization, repeat on another separately authorized pair; if unavailable, keep the single-pair limit explicit.
 3. When a candidate earns a listening trial, hold one blind, level-matched review comparing source, conversion, and target on multiple unseen lines in both directions. Record the owner's verdict on identity, intelligibility and artifacts separately. **Listening acceptance is pending.** Until that review supports promotion, keep the default unchanged and defer editor integration, emotion and delivery.
 

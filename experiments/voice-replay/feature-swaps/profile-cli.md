@@ -142,10 +142,17 @@ Its render callback receives only source PCM and numeric profile bytes.
 All source renders must complete and pass length and total sample bounds
 before any score callback receives a target; an invalid late render prevents
 the entire scoring phase. The outputs are immutable PCM bytes, bounded by
-the already validated source lengths. The callbacks are not hostile-code
-isolated processes; use independent custody and trusted implementation/version
-pins separately. File modification and incorrect real speaker identity
-cannot be ruled out by a matching hash.
+the already validated source lengths.
+
+The internal `experimental_adapter.render_source_pcm` callback
+accepts immutable little-endian PCM16 and raw numeric profile bytes,
+validates the same numeric schema and shares the existing WAV renderer's
+kernel and peak quantization. It returns PCM bytes with no file access or
+new CLI entrypoint. Use only inside a separately authorized diagnostic
+contract; it does not enforce the policy or verify rights on its own.
+The callbacks are not hostile-code isolated processes; use independent custody
+and trusted implementation/version pins separately. File modification and
+incorrect real speaker identity cannot be ruled out by a matching hash.
 
 Invalid, missing, overlapping or reordered commitments/bytes and
 missing/nonfinite metric rows fail closed. The diagnostic result is a

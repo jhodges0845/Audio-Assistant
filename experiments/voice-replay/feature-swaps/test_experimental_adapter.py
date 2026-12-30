@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 from scipy.io import wavfile
 import experimental_adapter as adapter
@@ -41,9 +42,70 @@ class AdapterTests(unittest.TestCase):
         adapter.render(src,self.profile,out)
         rate,y=wavfile.read(out)
         self.assertEqual((rate,y.shape,y.dtype),(16000,(16000,),np.int16))
+        raw = wavfile.read(src)[1].astype('<i2').tobytes()
+        self.assertEqual(adapter.render_source_pcm(raw, self.profile.read_bytes()),
+                         y.astype('<i2').tobytes())
         before=out.read_bytes()
         with self.assertRaises(FileExistsError): adapter.render(src,self.profile,out)
         self.assertEqual(before,out.read_bytes())
+
+    def test_source_pcm_legacy_quantization(self):
+        self.save()
+        profile = self.profile.read_bytes()
+        pcm = np.tile(np.array([-32768, -123, 0, 32767], dtype='<i2'), 160)
+        raw = pcm.tobytes()
+        synthetic = np.linspace(-.73, .19, pcm.size)
+        expected = np.rint(30000*synthetic/np.max(np.abs(synthetic))).astype('<i2')
+        src, out = self.root/'src.wav', self.root/'out.wav'
+        wavfile.write(src, 16000, pcm)
+        with patch.object(adapter.trajectory, 'convert', return_value={'kernel': synthetic}) as convert:
+            result = adapter.render_source_pcm(raw, profile)
+            self.assertIs(type(result), bytes)
+            self.assertEqual(result, expected.tobytes())
+            source_arg, model_arg = convert.call_args.args
+            np.testing.assert_array_equal(source_arg, pcm.astype(float)/32768)
+            self.assertEqual(set(model_arg), set(adapter.SHAPES))
+            adapter.render(src, self.profile, out)
+            np.testing.assert_array_equal(wavfile.read(out)[1], expected)
+            self.assertEqual(convert.call_count, 2)
+
+    def test_source_pcm_rejects_invalid_inputs_before_conversion(self):
+        self.save()
+        profile = self.profile.read_bytes()
+        raw = b'\x01\x00'*640
+        bad_pcm = [bytearray(raw), memoryview(raw), raw[:-2], raw+b'\x00',
+                   b'\x00'*1280, b'\x01\x00'*480001]
+        bad_profile = [bytearray(profile), memoryview(profile), str(self.profile),
+                       b'', b'x'*8_000_001, b'\xff', b'{"schema":1,"schema":1}',
+                       b'{"schema":"trajectory-kernel-v1","arrays":{"ratio":NaN}}',
+                       json.dumps({'profile': json.loads(profile)}).encode()]
+        self.arrays['ratio'] = True
+        self.save()
+        bad_profile.append(self.profile.read_bytes())
+        with patch.object(adapter.trajectory, 'convert', side_effect=AssertionError('unexpected DSP')) as convert:
+            for i, invalid in enumerate(bad_pcm):
+                with self.subTest(kind='pcm', case=i), self.assertRaises(ValueError):
+                    adapter.render_source_pcm(invalid, profile)
+            for i, invalid in enumerate(bad_profile):
+                with self.subTest(kind='profile', case=i), self.assertRaises(ValueError):
+                    adapter.render_source_pcm(raw, invalid)
+            convert.assert_not_called()
+
+    def test_source_pcm_maximum_and_invalid_conversion(self):
+        self.save()
+        profile = self.profile.read_bytes()
+        raw = b'\x01\x00'*640
+        max_pcm = b'\x01\x00'*480000
+        with patch.object(adapter.trajectory, 'convert',
+                          return_value={'kernel': np.ones(480000)}) as convert:
+            self.assertEqual(adapter.render_source_pcm(max_pcm, profile), (30000).to_bytes(2, 'little', signed=True)*480000)
+            convert.assert_called_once()
+        for i, output in enumerate([np.ones(639), np.ones((640, 1)), np.zeros(640),
+                                   np.full(640, np.nan), np.full(640, np.inf),
+                                   np.full(640, np.finfo(float).max)]):
+            with self.subTest(case=i), patch.object(adapter.trajectory, 'convert',
+                    return_value={'kernel': output}), self.assertRaises(ValueError):
+                adapter.render_source_pcm(raw, profile)
 
     def test_cli_both_directions(self):
         import subprocess, sys

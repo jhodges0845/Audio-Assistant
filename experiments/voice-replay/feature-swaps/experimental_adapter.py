@@ -78,13 +78,36 @@ def validate(doc):
 def render(source, profile, destination):
     return render_model(source,load(profile),destination)
 
-def render_model(source, model, destination):
-    rate, pcm = pcm16(source)
+def _render_pcm(rate, pcm, model):
     if rate != 16000 or pcm.ndim != 1 or pcm.dtype != np.int16 or not 640 <= pcm.size <= rate*30 or not pcm.any():
         raise ValueError("expected non-silent mono 16 kHz PCM16, 40 ms to 30 s")
     y = trajectory.convert(pcm.astype(float)/32768,model)["kernel"]
     if y.shape != pcm.shape or not np.isfinite(y).all() or not np.max(np.abs(y)):
         raise ValueError("invalid conversion output")
-    with publish(destination) as f:
-        wavfile.write(f,rate,np.rint(30000*y/np.max(np.abs(y))).astype("int16"))
+    # Retain the file renderer's existing quantization order.
+    with np.errstate(over="ignore", invalid="ignore"):
+        quantized = np.rint(30000*y/np.max(np.abs(y)))
+    if not np.isfinite(quantized).all():
+        raise ValueError("invalid conversion output")
+    return quantized.astype("int16")
 
+def render_model(source, model, destination):
+    rate, pcm = pcm16(source)
+    rendered = _render_pcm(rate, pcm, model)
+    with publish(destination) as f:
+        wavfile.write(f,rate,rendered)
+
+def render_source_pcm(source_pcm, profile):
+    """Internal source-only callback for a separately authorized diagnostic.
+
+    Accepts mono signed little-endian 16 kHz PCM16 and raw numeric profile
+    JSON, not paths or an envelope. This helper is not rights verification,
+    phase enforcement or a new CLI entrypoint.
+    """
+    if type(source_pcm) is not bytes or not 1280 <= len(source_pcm) <= 960000 or len(source_pcm) % 2:
+        raise ValueError("expected immutable bounded PCM16 bytes")
+    if type(profile) is not bytes or not 0 < len(profile) <= 8_000_000:
+        raise ValueError("expected immutable bounded numeric profile bytes")
+    pcm = np.frombuffer(source_pcm,dtype="<i2").astype(np.int16,copy=False)
+    model = validate(decode_doc(profile))
+    return _render_pcm(16000,pcm,model).astype("<i2",copy=False).tobytes()

@@ -137,6 +137,132 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
                 self.assertEqual(adapter.render_source_pcm(raw, profile), quantize(variants['kernel']))
 
+    def test_actual_callbacks_compose_in_matched_diagnostic(self):
+        # Bounded synthetic-only composition: stationary non-speech harmonics,
+        # declarative spectral parameters, no recordings or trained voice identity.
+        # Full 72/48 panel policy behavior is tested separately with test doubles.
+        from statistics import fmean
+        from unittest.mock import Mock
+        import prospective_diagnostic as diagnostic
+
+        t = np.arange(11200)/16000
+        names = ("envelope_db", "delta_db")
+        self.arrays["kernel_bias"] = np.linspace(-6, 6, 52).tolist()
+        acoustic = adapter.trajectory.acoustic
+
+        def pcm(f0, phase, weights):
+            envelope = .9 + .1*np.cos(2*np.pi*2*t + phase)
+            samples = envelope * sum(w*np.sin(2*np.pi*f0*h*t + phase)
+                                     for w, h in zip(weights, (1, 8, 16)))
+            return np.rint(samples).astype("<i2").tobytes()
+
+        def waveform(raw):
+            return np.frombuffer(raw, dtype="<i2").astype(float)/32768
+
+        def quantize(y):
+            return np.rint(30000*y/np.max(np.abs(y))).astype("<i2").tobytes()
+
+        def acoustic_scores(source, rendered, target):
+            # Same two envelope/adjacent-error formulas as trajectory_study,
+            # but an intentionally known same-time frame correspondence. Do
+            # not import that corpus runner or claim its alignment equivalence.
+            s = acoustic.features(waveform(source), 16000)
+            out = acoustic.features(waveform(rendered), 16000)[0]
+            ref = acoustic.features(waveform(target), 16000)[0]
+            self.assertEqual(out.shape, ref.shape)
+            active = s[2] > .035*s[2].max()
+            adjacent = active[1:] & active[:-1]
+            self.assertTrue(active.any() and adjacent.any())
+            delta = np.diff(out, axis=0) - np.diff(ref, axis=0)
+            return {"envelope_db": float(np.abs(out-ref)[active].mean()),
+                    "delta_db": float(np.abs(delta)[adjacent].mean())}
+
+        original_sizes = dict(diagnostic.SIZES)
+        for direction, ratio, start in (("deep-to-bright", 1.2, 150),
+                                         ("bright-to-deep", .8, 210)):
+            with self.subTest(direction=direction):
+                self.arrays["ratio"] = ratio
+                self.arrays["cutoff"] = 85 if ratio > 1 else 44
+                profile = json.dumps(dict(schema="trajectory-kernel-v1",
+                                          arrays=self.arrays)).encode()
+                digest = diagnostic.digest
+                policies = dict(version="matched-diagnostic-policy-v2",
+                                direction=direction, profile_sha256=digest(profile),
+                                metrics=list(names),
+                                implementations={r: digest(("fixture:"+r).encode())
+                                                 for r in ("candidate", "control", "scorer")})
+                panels = {}
+                for phase, offsets in (("diagnostic", (0, 11)), ("final", (23,))):
+                    pairs = tuple((digest(f"fixture:{direction}:{phase}:{i}".encode()),
+                                   pcm(start+i, .1+i/100, (8000, 5000, 2500)),
+                                   pcm((start+i)*ratio, .5+i/100, (7000, 2400, 5000)))
+                                  for i in offsets)
+                    panels[phase] = pairs
+                    inventory = [dict(entry_sha256=e, source_pcm_sha256=digest(s),
+                                      target_pcm_sha256=digest(z)) for e, s, z in pairs]
+                    split = dict(receipt_sha256=digest((phase+":receipt").encode()),
+                                 reserved_manifest_sha256=digest((phase+":manifest").encode()),
+                                 reserved_inventory=inventory)
+                    split["reserved_snapshot_sha256"] = diagnostic.inventory_commitment(
+                        split["reserved_manifest_sha256"], inventory)
+                    policies[phase] = split
+                split = policies["diagnostic"]
+                pairs = panels["diagnostic"]
+                report = dict(version="paired-preflight-v2",
+                              profile_sha256=policies["profile_sha256"],
+                              direction=direction, reserved_pairs=len(pairs),
+                              verified="local snapshots only; no evaluation", **split)
+                loader = Mock(return_value=(report, profile, pairs))
+
+                # Compute direct legacy variants independently of the v2 entry
+                # point; both actual immutable-byte callbacks must match.
+                model = adapter.validate(adapter.decode_doc(profile))
+                expected = []
+                expected_scores = []
+                for _, source, target in pairs:
+                    variants = adapter.trajectory.convert(waveform(source), model)
+                    a, b = (quantize(variants[k]) for k in ("kernel", "pitch"))
+                    self.assertNotEqual(a, b)
+                    expected.append((a, b))
+                    expected_scores.append((acoustic_scores(source, a, target),
+                                            acoustic_scores(source, b, target)))
+                seen = []
+                def score(source, rendered, target):
+                    i, variant = divmod(len(seen), 2)
+                    self.assertEqual((source, target), pairs[i][1:])
+                    self.assertEqual(rendered, expected[i][variant])
+                    seen.append((i, variant))
+                    return acoustic_scores(source, rendered, target)
+
+                commitments = policies["implementations"]
+                registry = {commitments["candidate"]: adapter.render_source_pcm,
+                            commitments["control"]: adapter.render_pitch_control_pcm,
+                            commitments["scorer"]: score}
+                raw = json.dumps(policies).encode()
+                # Small panels only in this integration fixture; no production
+                # count or evaluation policy change.
+                with patch.dict(diagnostic.SIZES, {"diagnostic": 2, "final": 1}, clear=True):
+                    result = diagnostic.run_matched_diagnostic(
+                        "diagnostic", raw, digest(raw), loader, registry)
+                self.assertEqual(diagnostic.SIZES, original_sizes)
+                self.assertEqual(seen, [(0, 0), (0, 1), (1, 0), (1, 1)])
+                loader.assert_called_once_with(split["receipt_sha256"],
+                                               split["reserved_snapshot_sha256"],
+                                               split["reserved_manifest_sha256"])
+                self.assertEqual(result["direction"], direction)
+                self.assertEqual(result["policy_sha256"], digest(raw))
+                self.assertEqual(result["profile_sha256"], digest(profile))
+                self.assertEqual(result["snapshot_sha256"], split["reserved_snapshot_sha256"])
+                self.assertEqual(result["receipt_sha256"], split["receipt_sha256"])
+                self.assertEqual(result["diagnostic_pairs"], 2)
+                self.assertFalse(result["authorization"])
+                self.assertEqual(result["implementations"], commitments)
+                self.assertEqual(result["metric_means"], {
+                    "candidate": {n: fmean(a[n] for a, b in expected_scores) for n in names},
+                    "control": {n: fmean(b[n] for a, b in expected_scores) for n in names},
+                    "candidate_minus_control": {
+                        n: fmean(a[n]-b[n] for a, b in expected_scores) for n in names}})
+
     def test_pitch_control_reuses_input_and_output_guards(self):
         self.save()
         profile = self.profile.read_bytes()

@@ -160,6 +160,27 @@ renderer identities, metric protocol and roles; the current policy alone
 does not bind a particular callback or confer permission. No published
 speaker, artifact or listening result follows from the synthetic tests.
 
+The opt-in `run_matched_diagnostic` API accepts a separate
+`matched-diagnostic-policy-v2` contract with the same split, profile and
+metric fields plus `implementations`: an exact mapping of `candidate`,
+`control` and `scorer` to three distinct SHA256 commitments. A separately
+trusted registry must supply exactly those digest-to-callable entries;
+missing, extra or duplicated commitments and duplicate callback objects
+are rejected before a snapshot load. A registry match does **not**
+measure or authenticate code or environment identity: an independent
+custodian must verify the actual bindings. This does not replace a v1
+policy or authorize any data.
+
+Each variant receives the same validated immutable source and profile
+bytes for all 72 diagnostic pairs. Both complete render panels must pass
+the existing per-variant byte bounds before the shared scorer sees a
+target. Matching pair rows produce candidate and control means and the
+mean per-pair candidate-minus-control difference for each declared
+finite numeric metric. Invalid late render/metric rows, nonfinite
+differences and invalid means produce no summary. No thresholds, metric
+directionality, rank, acceptance, model promotion or final access are
+implemented. The v1 single-render API retains its original contract.
+
 The callbacks are not hostile-code isolated processes; use independent custody
 and trusted implementation/version pins separately. File modification and
 incorrect real speaker identity cannot be ruled out by a matching hash.

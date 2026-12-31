@@ -504,3 +504,152 @@ class ProspectiveDiagnosticTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid diagnostic means"):
             self.run_panel(loader, render, score)
         self.assertEqual((render.call_count, score.call_count), (72, 72))
+
+    def matched_registry(self, candidate, control, scorer):
+        self.policy["version"] = "matched-diagnostic-policy-v2"
+        self.policy["implementations"] = {role: self.digest(role.encode())
+                                           for role in ("candidate", "control", "scorer")}
+        return dict(zip(self.policy["implementations"].values(),
+                        (candidate, control, scorer)))
+
+    def run_matched(self, loader, registry, phase="diagnostic", raw=None, pin=None):
+        from prospective_diagnostic import run_matched_diagnostic
+        if raw is None:
+            raw = json.dumps(self.policy).encode()
+        if pin is None:
+            pin = self.digest(raw)
+        return run_matched_diagnostic(phase, raw, pin, loader, registry)
+
+    def test_matched_panel_order_identity_and_paired_deltas(self):
+        from unittest.mock import Mock
+        import struct
+        calls = []
+        def candidate(source, profile):
+            self.assertEqual(source, self.pairs[len(calls)][1])
+            self.assertEqual(profile, self.profile)
+            calls.append("candidate")
+            return struct.pack("<h", 300)*640
+        def control(source, profile):
+            self.assertEqual(source, self.pairs[len(calls)-72][1])
+            self.assertEqual(profile, self.profile)
+            calls.append("control")
+            return struct.pack("<h", 200)*640
+        row = {}
+        def score(source, rendered, target):
+            i, variant = divmod(len(calls)-144, 2)
+            self.assertEqual(calls[:144], ["candidate"]*72 + ["control"]*72)
+            self.assertEqual((source, target), self.pairs[i][1:])
+            self.assertEqual(struct.unpack_from("<h", rendered)[0], (300, 200)[variant])
+            calls.append("score")
+            # Deliberately reuse the metric dict and alternate its values.
+            row.update(fixture_a=(i+1 if variant == 0 else 2*(i+1)),
+                       fixture_b=(-3.0 if variant == 0 else 2.0))
+            return row
+        registry = self.matched_registry(candidate, control, score)
+        def load(*args):
+            # Mutating the caller registry after validation cannot swap the captured refs.
+            registry.clear()
+            return self.result
+        loader = Mock(side_effect=load)
+        report = self.run_matched(loader, registry)
+        split = self.policy["diagnostic"]
+        loader.assert_called_once_with(split["receipt_sha256"], split["reserved_snapshot_sha256"],
+                                       split["reserved_manifest_sha256"])
+        self.assertEqual(calls, ["candidate"]*72 + ["control"]*72 + ["score"]*144)
+        self.assertEqual(report["metric_means"], {
+            "candidate": {"fixture_a": 36.5, "fixture_b": -3.0},
+            "control": {"fixture_a": 73.0, "fixture_b": 2.0},
+            "candidate_minus_control": {"fixture_a": -36.5, "fixture_b": -5.0}})
+        self.assertEqual(report["implementations"], self.policy["implementations"])
+        self.assertEqual(report["diagnostic_pairs"], 72)
+        self.assertFalse(report["authorization"])
+        self.assertNotIn("reserved_inventory", report)
+
+    def test_matched_policy_and_registry_fail_before_loader(self):
+        from unittest.mock import Mock
+        import copy
+        candidate, control, score = Mock(), Mock(), Mock()
+        registry = self.matched_registry(candidate, control, score)
+        original = copy.deepcopy(self.policy)
+        loader = Mock()
+        for phase in ("final", "fit", None):
+            with self.subTest(phase=phase), self.assertRaises(ValueError):
+                self.run_matched(loader, registry, phase=phase)
+        for change in ("missing role", "extra role", "duplicate digest", "nonhex digest",
+                       "v1 version", "stale digest", "overlap"):
+            self.policy = copy.deepcopy(original)
+            roles = self.policy["implementations"]
+            if change == "missing role":
+                del roles["candidate"]
+            elif change == "extra role":
+                roles["other"] = self.digest(b"other")
+            elif change == "duplicate digest":
+                roles["control"] = roles["candidate"]
+            elif change == "nonhex digest":
+                roles["control"] = "not-a-hash"
+            elif change == "v1 version":
+                self.policy["version"] = "paired-diagnostic-policy-v1"
+            elif change == "stale digest":
+                roles["candidate"] = self.digest(b"changed")
+            else:
+                self.policy["final"] = self.policy["diagnostic"]
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.run_matched(loader, registry)
+        self.policy = original
+        roles = self.policy["implementations"]
+        for wrong in (dict(registry, extra=Mock()),
+                      {k: v for k, v in registry.items() if k != roles["control"]},
+                      dict(registry, **{roles["control"]: candidate}),
+                      dict(registry, **{roles["control"]: None})):
+            with self.assertRaises(ValueError):
+                self.run_matched(loader, wrong)
+        raw = json.dumps(self.policy).encode()
+        with self.assertRaises(ValueError):
+            self.run_matched(loader, registry, raw=raw, pin="0"*64)
+        # Legacy entry point must not accept the v2 contract.
+        with self.assertRaises(ValueError):
+            self.run_panel(loader, candidate, score)
+        loader.assert_not_called()
+        candidate.assert_not_called()
+        control.assert_not_called()
+        score.assert_not_called()
+
+    def test_matched_late_failure_never_scores_partial_panel(self):
+        from unittest.mock import Mock
+        pcm = self.pairs[0][1]
+        for bad_role in ("candidate", "control"):
+            candidate, control = Mock(return_value=pcm), Mock(return_value=pcm)
+            score = Mock()
+            bad = candidate if bad_role == "candidate" else control
+            bad.side_effect = [pcm]*71 + [b""]
+            registry = self.matched_registry(candidate, control, score)
+            with self.assertRaisesRegex(ValueError, "invalid diagnostic render"):
+                self.run_matched(Mock(return_value=self.result), registry)
+            self.assertEqual(candidate.call_count, 72)
+            self.assertEqual(control.call_count, (0 if bad_role == "candidate" else 72))
+            score.assert_not_called()
+        candidate, control, score = Mock(), Mock(), Mock()
+        registry = self.matched_registry(candidate, control, score)
+        bad = (self.report, self.profile, self.pairs[::-1])
+        with self.assertRaises(ValueError):
+            self.run_matched(Mock(return_value=bad), registry)
+        candidate.assert_not_called()
+        control.assert_not_called()
+        score.assert_not_called()
+
+    def test_matched_invalid_metric_and_delta_fail_closed(self):
+        from unittest.mock import Mock
+        pcm = self.pairs[0][1]
+        valid = {"fixture_a": 1, "fixture_b": -4.0}
+        for side_effect, reason in (
+            ([valid]*143 + [{"fixture_a": 1}], "invalid diagnostic metrics"),
+            ([{"fixture_a": 1e308, "fixture_b": 0},
+              {"fixture_a": -1e308, "fixture_b": 0}], "invalid diagnostic metric delta"),
+            ([{"fixture_a": 1e308, "fixture_b": 1e308}]*144, "invalid diagnostic means"),
+        ):
+            candidate, control = Mock(return_value=pcm), Mock(return_value=pcm)
+            score = Mock(side_effect=side_effect)
+            registry = self.matched_registry(candidate, control, score)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.run_matched(Mock(return_value=self.result), registry)
+            self.assertEqual((candidate.call_count, control.call_count), (72, 72))

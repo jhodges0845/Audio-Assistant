@@ -53,15 +53,25 @@ def inventory_commitment(manifest_sha256, inventory):
                              sort_keys=True, separators=(",", ":")).encode("ascii"))
 
 
-def validate_policy(raw, expected):
+def _validate_policy(raw, expected, *, matched):
     require(type(raw) is bytes and 0 < len(raw) <= 128000 and hex_digest(expected)
             and digest(raw) == expected, "policy hash mismatch")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
                      parse_constant=invalid_constant)
-    require(exact(doc, ("version", "direction", "profile_sha256", "diagnostic", "final", "metrics"))
-            and doc["version"] == "paired-diagnostic-policy-v1"
+    fields = ("version", "direction", "profile_sha256", "diagnostic", "final", "metrics")
+    version = "paired-diagnostic-policy-v1"
+    if matched:
+        fields += ("implementations",)
+        version = "matched-diagnostic-policy-v2"
+    require(exact(doc, fields)
+            and doc["version"] == version
             and doc["direction"] in DIRECTIONS and hex_digest(doc["profile_sha256"]),
             "invalid diagnostic policy")
+    if matched:
+        roles = doc["implementations"]
+        require(exact(roles, ("candidate", "control", "scorer"))
+                and all(hex_digest(h) for h in roles.values())
+                and len(set(roles.values())) == 3, "invalid implementation commitments")
     metrics = doc["metrics"]
     require(type(metrics) is list and 1 <= len(metrics) <= 16
             and all(type(m) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", m) for m in metrics)
@@ -94,6 +104,10 @@ def validate_policy(raw, expected):
     return doc
 
 
+def validate_policy(raw, expected):
+    return _validate_policy(raw, expected, matched=False)
+
+
 def valid_pcm(raw):
     return (type(raw) is bytes and MIN_BYTES <= len(raw) <= MAX_BYTES
             and len(raw) % 2 == 0 and any(raw))
@@ -108,21 +122,7 @@ def finite_number(value):
         return False
 
 
-def run_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, render_source, score_pair):
-    """Execute an externally pinned *diagnostic* panel, not a final gate.
-
-    load_snapshot(receipt_sha256, snapshot_sha256, manifest_sha256) must call the separately
-    authorized preflight snapshot loader. It returns (report, profile_bytes,
-    tuple of (entry_sha256, source_pcm_bytes, target_pcm_bytes)).
-    render_source(source_pcm_bytes, profile_bytes) returns PCM16 bytes.
-    score_pair(source_pcm_bytes, rendered_pcm_bytes, target_pcm_bytes) returns
-    exactly the finite numeric metric keys pinned in the policy. All source
-    renders complete and pass the byte/length checks before the first score
-    callback sees a target. No threshold is interpreted here; means summarize
-    the full diagnostic panel only.
-    """
-    require(type(phase) is str and phase == "diagnostic", "only diagnostic phase is implemented")
-    policy = validate_policy(policy_raw, policy_sha256)
+def _load_panel(policy, load_snapshot):
     split = policy["diagnostic"]
     result = load_snapshot(split["receipt_sha256"], split["reserved_snapshot_sha256"],
                            split["reserved_manifest_sha256"])
@@ -154,6 +154,10 @@ def run_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, render_sourc
         source_total += len(source)
         total += len(source) + len(target)
         require(total <= MAX_TOTAL_BYTES, "diagnostic sample budget exceeded")
+    return split, profile, pairs, source_total
+
+
+def _render_panel(pairs, profile, source_total, render_source):
     # Render the complete validated source panel before any scoring callback
     # receives a target. A later render cannot get feedback from an earlier score.
     outputs, output_total = [], 0
@@ -165,23 +169,99 @@ def run_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, render_sourc
         require(output_total <= source_total, "diagnostic render budget exceeded")
         outputs.append(rendered)
     require(output_total == source_total, "diagnostic render length mismatch")
-    outputs = tuple(outputs)
-    names = tuple(policy["metrics"])
-    values = {name: [] for name in names}
-    for (_, source, target), rendered in zip(pairs, outputs):
-        row = score_pair(source, rendered, target)
-        require(exact(row, names)
-                and all(finite_number(v) for v in row.values()),
-                "invalid diagnostic metrics")
-        for name in names:
-            values[name].append(row[name])
+    return tuple(outputs)
+
+
+def _checked_scores(names, score_pair, source, rendered, target):
+    row = score_pair(source, rendered, target)
+    require(exact(row, names)
+            and all(finite_number(v) for v in row.values()),
+            "invalid diagnostic metrics")
+    # Copy immediately: a scoring callback may reuse a mutable dictionary.
+    return dict(row)
+
+
+def _means(values):
     try:
-        means = {name: fmean(values[name]) for name in names}
+        means = {name: fmean(rows) for name, rows in values.items()}
     except (OverflowError, ValueError) as exc:
         raise ValueError("invalid diagnostic means") from exc
     require(all(math.isfinite(v) for v in means.values()), "invalid diagnostic means")
+    return means
+
+
+def run_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, render_source, score_pair):
+    """Execute an externally pinned *diagnostic* panel, not a final gate.
+
+    load_snapshot(receipt_sha256, snapshot_sha256, manifest_sha256) must call the separately
+    authorized preflight snapshot loader. It returns (report, profile_bytes,
+    tuple of (entry_sha256, source_pcm_bytes, target_pcm_bytes)).
+    render_source(source_pcm_bytes, profile_bytes) returns PCM16 bytes.
+    score_pair(source_pcm_bytes, rendered_pcm_bytes, target_pcm_bytes) returns
+    exactly the finite numeric metric keys pinned in the policy. All source
+    renders complete and pass the byte/length checks before the first score
+    callback sees a target. No threshold is interpreted here; means summarize
+    the full diagnostic panel only.
+    """
+    require(type(phase) is str and phase == "diagnostic", "only diagnostic phase is implemented")
+    policy = validate_policy(policy_raw, policy_sha256)
+    split, profile, pairs, source_total = _load_panel(policy, load_snapshot)
+    outputs = _render_panel(pairs, profile, source_total, render_source)
+    names = tuple(policy["metrics"])
+    values = {name: [] for name in names}
+    for (_, source, target), rendered in zip(pairs, outputs):
+        row = _checked_scores(names, score_pair, source, rendered, target)
+        for name in names:
+            values[name].append(row[name])
+    means = _means(values)
     return {"version": "paired-diagnostic-execution-v1", "policy_sha256": policy_sha256,
             "receipt_sha256": split["receipt_sha256"], "profile_sha256": policy["profile_sha256"],
             "snapshot_sha256": split["reserved_snapshot_sha256"], "direction": policy["direction"],
             "diagnostic_pairs": SIZES["diagnostic"], "metric_means": means,
             "authorization": False, "status": "diagnostic summary only; no acceptance or final access"}
+
+
+def run_matched_diagnostic(phase, policy_raw, policy_sha256, load_snapshot, registry):
+    """Summarize two source-only variants on one diagnostic snapshot.
+
+    A v2 policy pins three distinct external implementation commitments:
+    candidate renderer, control renderer, and a shared metric callback. The
+    trusted caller provides exactly those digest-to-callable mappings. A
+    registry match is not code hashing, attestation, sandboxing or rights
+    verification; independent custody must establish the actual bindings.
+    Both render panels must finish before any target is passed to the scorer.
+    No final execution, thresholds, selection or promotion is implemented.
+    """
+    require(type(phase) is str and phase == "diagnostic", "only diagnostic phase is implemented")
+    policy = _validate_policy(policy_raw, policy_sha256, matched=True)
+    roles = policy["implementations"]
+    require(exact(registry, roles.values())
+            and all(callable(cb) for cb in registry.values()),
+            "implementation registry mismatch")
+    candidate, control, score = (registry[roles[role]]
+                                 for role in ("candidate", "control", "scorer"))
+    require(len({id(candidate), id(control), id(score)}) == 3,
+            "duplicate implementation callbacks")
+    # Capture the validated references before invoking any external callback.
+    split, profile, pairs, source_total = _load_panel(policy, load_snapshot)
+    candidate_outputs = _render_panel(pairs, profile, source_total, candidate)
+    control_outputs = _render_panel(pairs, profile, source_total, control)
+    names = tuple(policy["metrics"])
+    values = {role: {name: [] for name in names}
+              for role in ("candidate", "control", "candidate_minus_control")}
+    for (_, source, target), a, b in zip(pairs, candidate_outputs, control_outputs):
+        first = _checked_scores(names, score, source, a, target)
+        second = _checked_scores(names, score, source, b, target)
+        for name in names:
+            delta = first[name] - second[name]
+            require(finite_number(delta), "invalid diagnostic metric delta")
+            values["candidate"][name].append(first[name])
+            values["control"][name].append(second[name])
+            values["candidate_minus_control"][name].append(delta)
+    means = {role: _means(rows) for role, rows in values.items()}
+    return {"version": "matched-diagnostic-execution-v2", "policy_sha256": policy_sha256,
+            "receipt_sha256": split["receipt_sha256"], "profile_sha256": policy["profile_sha256"],
+            "snapshot_sha256": split["reserved_snapshot_sha256"], "direction": policy["direction"],
+            "diagnostic_pairs": SIZES["diagnostic"], "implementations": dict(roles),
+            "metric_means": means, "authorization": False,
+            "status": "matched diagnostic summary only; no acceptance or final access"}

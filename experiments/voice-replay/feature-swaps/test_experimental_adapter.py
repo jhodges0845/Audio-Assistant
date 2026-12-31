@@ -107,6 +107,52 @@ class AdapterTests(unittest.TestCase):
                     return_value={'kernel': output}), self.assertRaises(ValueError):
                 adapter.render_source_pcm(raw, profile)
 
+    def test_pitch_control_matches_legacy_pitch_both_directions(self):
+        # Stationary synthetic harmonics, not speech, training data or a listening test.
+        t = np.arange(16000)/16000
+        source = np.rint(8000*np.sin(2*np.pi*150*t) +
+                         5000*np.sin(2*np.pi*1200*t) +
+                         2500*np.sin(2*np.pi*2400*t)).astype('<i2')
+        raw = source.tobytes()
+        self.arrays['kernel_bias'] = np.linspace(-6, 6, 52).tolist()
+
+        def quantize(y):
+            return np.rint(30000*y/np.max(np.abs(y))).astype('<i2').tobytes()
+
+        for ratio in (1.2, .8):
+            with self.subTest(ratio=ratio):
+                self.arrays['ratio'] = ratio
+                self.save()
+                profile = self.profile.read_bytes()
+                # Historical source-only carrier, computed by the actual full mapper.
+                variants = adapter.trajectory.convert(source.astype(float)/32768,
+                                                      adapter.load(self.profile))
+                expected = quantize(variants['pitch'])
+                self.assertNotEqual(expected, quantize(variants['kernel']))
+                with patch.object(adapter.trajectory, 'convert',
+                                  side_effect=AssertionError('learned mapper called by control')):
+                    actual = adapter.render_pitch_control_pcm(raw, profile)
+                self.assertIs(type(actual), bytes)
+                self.assertEqual(len(actual), len(raw))
+                self.assertEqual(actual, expected)
+                self.assertEqual(adapter.render_source_pcm(raw, profile), quantize(variants['kernel']))
+
+    def test_pitch_control_reuses_input_and_output_guards(self):
+        self.save()
+        profile = self.profile.read_bytes()
+        raw = b'\x01\x00' * 640
+        with patch.object(adapter.trajectory, 'carrier',
+                          side_effect=AssertionError('unexpected DSP')) as carrier:
+            for bad_pcm, bad_profile in ((bytearray(raw), profile), (raw[:-2], profile),
+                                         (bytes(len(raw)), profile), (raw, b'{}'),
+                                         (raw, bytearray(profile)), (raw, self.profile)):
+                with self.subTest(pcm_type=type(bad_pcm), profile_type=type(bad_profile)), self.assertRaises(ValueError):
+                    adapter.render_pitch_control_pcm(bad_pcm, bad_profile)
+            carrier.assert_not_called()
+        for invalid in (np.full(640,np.nan), np.ones(639), np.zeros(640)):
+            with patch.object(adapter.trajectory, 'carrier', return_value=invalid), self.assertRaises(ValueError):
+                adapter.render_pitch_control_pcm(raw, profile)
+
     def test_cli_both_directions(self):
         import subprocess, sys
         cli = str(Path(__file__).with_name("profile_cli.py"))

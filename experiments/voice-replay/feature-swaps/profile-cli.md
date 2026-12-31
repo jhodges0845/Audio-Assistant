@@ -150,6 +150,16 @@ validates the same numeric schema and shares the existing WAV renderer's
 kernel and peak quantization. It returns PCM bytes with no file access or
 new CLI entrypoint. Use only inside a separately authorized diagnostic
 contract; it does not enforce the policy or verify rights on its own.
+
+For a matched source-only control, `render_pitch_control_pcm` accepts the
+same immutable inputs and applies the historical pitch carrier (including
+its existing high-pass cutoff) and the same PCM quantization, without a
+learned spectral correction. Neither callback loads a target. A technical
+comparison still needs the same qualified inputs and separately pinned
+renderer identities, metric protocol and roles; the current policy alone
+does not bind a particular callback or confer permission. No published
+speaker, artifact or listening result follows from the synthetic tests.
+
 The callbacks are not hostile-code isolated processes; use independent custody
 and trusted implementation/version pins separately. File modification and
 incorrect real speaker identity cannot be ruled out by a matching hash.

@@ -78,10 +78,15 @@ def validate(doc):
 def render(source, profile, destination):
     return render_model(source,load(profile),destination)
 
-def _render_pcm(rate, pcm, model):
+def _render_pcm(rate, pcm, model, *, pitch_control=False):
     if rate != 16000 or pcm.ndim != 1 or pcm.dtype != np.int16 or not 640 <= pcm.size <= rate*30 or not pcm.any():
         raise ValueError("expected non-silent mono 16 kHz PCM16, 40 ms to 30 s")
-    y = trajectory.convert(pcm.astype(float)/32768,model)["kernel"]
+    source = pcm.astype(float)/32768
+    if pitch_control:
+        # Match trajectory.convert(...)["pitch"] without running any learned mapper.
+        y = trajectory.carrier(source, float(model["ratio"]), float(model["cutoff"]))
+    else:
+        y = trajectory.convert(source,model)["kernel"]
     if y.shape != pcm.shape or not np.isfinite(y).all() or not np.max(np.abs(y)):
         raise ValueError("invalid conversion output")
     # Retain the file renderer's existing quantization order.
@@ -97,17 +102,29 @@ def render_model(source, model, destination):
     with publish(destination) as f:
         wavfile.write(f,rate,rendered)
 
-def render_source_pcm(source_pcm, profile):
-    """Internal source-only callback for a separately authorized diagnostic.
-
-    Accepts mono signed little-endian 16 kHz PCM16 and raw numeric profile
-    JSON, not paths or an envelope. This helper is not rights verification,
-    phase enforcement or a new CLI entrypoint.
-    """
+def _render_source_bytes(source_pcm, profile, *, pitch_control):
     if type(source_pcm) is not bytes or not 1280 <= len(source_pcm) <= 960000 or len(source_pcm) % 2:
         raise ValueError("expected immutable bounded PCM16 bytes")
     if type(profile) is not bytes or not 0 < len(profile) <= 8_000_000:
         raise ValueError("expected immutable bounded numeric profile bytes")
     pcm = np.frombuffer(source_pcm,dtype="<i2").astype(np.int16,copy=False)
     model = validate(decode_doc(profile))
-    return _render_pcm(16000,pcm,model).astype("<i2",copy=False).tobytes()
+    return _render_pcm(16000,pcm,model,pitch_control=pitch_control).astype("<i2",copy=False).tobytes()
+
+def render_source_pcm(source_pcm, profile):
+    """Internal source-only kernel callback for a separately authorized diagnostic.
+
+    Accepts mono signed little-endian 16 kHz PCM16 and raw numeric profile
+    JSON, not paths or an envelope. This helper is not rights verification,
+    phase enforcement or a new CLI entrypoint.
+    """
+    return _render_source_bytes(source_pcm, profile, pitch_control=False)
+
+def render_pitch_control_pcm(source_pcm, profile):
+    """Matched legacy pitch carrier, including its existing high-pass filter.
+
+    Uses the same validated input, profile and PCM quantization as the kernel
+    callback, but does not use learned spectral predictions. Diagnostic only:
+    no file I/O, evaluation, authorization or change to the default renderer.
+    """
+    return _render_source_bytes(source_pcm, profile, pitch_control=True)

@@ -138,17 +138,52 @@ class AdapterTests(unittest.TestCase):
                 self.assertEqual(adapter.render_source_pcm(raw, profile), quantize(variants['kernel']))
 
     def test_actual_callbacks_compose_in_matched_diagnostic(self):
+        # Keep the dependency-light Windows/source-only fixture. It exercises
+        # the same mapper variants with a known same-time correspondence.
+        names = ("envelope_db", "delta_db")
+        acoustic = adapter.trajectory.acoustic
+
+        def wave(raw):
+            return np.frombuffer(raw, dtype="<i2").astype(float)/32768
+
+        def acoustic_scores(source, rendered, target):
+            # Same two envelope/adjacent-error formulas as trajectory_study,
+            # but an intentionally known same-time frame correspondence. Do
+            # not import that corpus runner or claim its alignment equivalence.
+            s = acoustic.features(wave(source), 16000)
+            out = acoustic.features(wave(rendered), 16000)[0]
+            ref = acoustic.features(wave(target), 16000)[0]
+            self.assertEqual(out.shape, ref.shape)
+            active = s[2] > .035*s[2].max()
+            adjacent = active[1:] & active[:-1]
+            self.assertTrue(active.any() and adjacent.any())
+            delta = np.diff(out, axis=0) - np.diff(ref, axis=0)
+            return {"envelope_db": float(np.abs(out-ref)[active].mean()),
+                    "delta_db": float(np.abs(delta)[adjacent].mean())}
+
+        self._check_matched_callbacks(names, acoustic_scores)
+
+    def test_actual_historical_scorer_composes_in_matched_diagnostic(self):
+        # The Linux research job installs the existing pinned WORLD extra;
+        # Windows profile smoke intentionally exercises source-only callbacks.
+        import importlib.util
+        import sys
+        if sys.platform == "win32" and importlib.util.find_spec("pyworld") is None:
+            self.skipTest("WORLD extra not installed in Windows profile smoke")
+        from diagnostic_scorer import METRICS, score_pair
+
+        self._check_matched_callbacks(METRICS, score_pair)
+
+    def _check_matched_callbacks(self, names, score_pair):
         # Bounded synthetic-only composition: stationary non-speech harmonics,
         # declarative spectral parameters, no recordings or trained voice identity.
         # Full 72/48 panel policy behavior is tested separately with test doubles.
         from statistics import fmean
-        from unittest.mock import Mock
+        from unittest.mock import Mock, call
         import prospective_diagnostic as diagnostic
 
         t = np.arange(11200)/16000
-        names = ("envelope_db", "delta_db")
         self.arrays["kernel_bias"] = np.linspace(-6, 6, 52).tolist()
-        acoustic = adapter.trajectory.acoustic
 
         def pcm(f0, phase, weights):
             envelope = .9 + .1*np.cos(2*np.pi*2*t + phase)
@@ -161,21 +196,6 @@ class AdapterTests(unittest.TestCase):
 
         def quantize(y):
             return np.rint(30000*y/np.max(np.abs(y))).astype("<i2").tobytes()
-
-        def acoustic_scores(source, rendered, target):
-            # Same two envelope/adjacent-error formulas as trajectory_study,
-            # but an intentionally known same-time frame correspondence. Do
-            # not import that corpus runner or claim its alignment equivalence.
-            s = acoustic.features(waveform(source), 16000)
-            out = acoustic.features(waveform(rendered), 16000)[0]
-            ref = acoustic.features(waveform(target), 16000)[0]
-            self.assertEqual(out.shape, ref.shape)
-            active = s[2] > .035*s[2].max()
-            adjacent = active[1:] & active[:-1]
-            self.assertTrue(active.any() and adjacent.any())
-            delta = np.diff(out, axis=0) - np.diff(ref, axis=0)
-            return {"envelope_db": float(np.abs(out-ref)[active].mean()),
-                    "delta_db": float(np.abs(delta)[adjacent].mean())}
 
         original_sizes = dict(diagnostic.SIZES)
         for direction, ratio, start in (("deep-to-bright", 1.2, 150),
@@ -224,28 +244,26 @@ class AdapterTests(unittest.TestCase):
                     a, b = (quantize(variants[k]) for k in ("kernel", "pitch"))
                     self.assertNotEqual(a, b)
                     expected.append((a, b))
-                    expected_scores.append((acoustic_scores(source, a, target),
-                                            acoustic_scores(source, b, target)))
-                seen = []
-                def score(source, rendered, target):
-                    i, variant = divmod(len(seen), 2)
-                    self.assertEqual((source, target), pairs[i][1:])
-                    self.assertEqual(rendered, expected[i][variant])
-                    seen.append((i, variant))
-                    return acoustic_scores(source, rendered, target)
+                    expected_scores.append((score_pair(source, a, target),
+                                            score_pair(source, b, target)))
+                expected_calls = [call(tuple(names), score_pair, source, output, target)
+                                  for (_, source, target), outputs in zip(pairs, expected)
+                                  for output in outputs]
 
                 commitments = policies["implementations"]
                 registry = {commitments["candidate"]: adapter.render_source_pcm,
                             commitments["control"]: adapter.render_pitch_control_pcm,
-                            commitments["scorer"]: score}
+                            commitments["scorer"]: score_pair}
                 raw = json.dumps(policies).encode()
                 # Small panels only in this integration fixture; no production
                 # count or evaluation policy change.
-                with patch.dict(diagnostic.SIZES, {"diagnostic": 2, "final": 1}, clear=True):
+                with patch.dict(diagnostic.SIZES, {"diagnostic": 2, "final": 1}, clear=True), \
+                     patch.object(diagnostic, "_checked_scores",
+                                  wraps=diagnostic._checked_scores) as checked:
                     result = diagnostic.run_matched_diagnostic(
                         "diagnostic", raw, digest(raw), loader, registry)
                 self.assertEqual(diagnostic.SIZES, original_sizes)
-                self.assertEqual(seen, [(0, 0), (0, 1), (1, 0), (1, 1)])
+                self.assertEqual(checked.call_args_list, expected_calls)
                 loader.assert_called_once_with(split["receipt_sha256"],
                                                split["reserved_snapshot_sha256"],
                                                split["reserved_manifest_sha256"])

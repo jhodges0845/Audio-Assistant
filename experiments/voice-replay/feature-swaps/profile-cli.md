@@ -181,6 +181,36 @@ differences and invalid means produce no summary. No thresholds, metric
 directionality, rank, acceptance, model promotion or final access are
 implemented. The v1 single-render API retains its original contract.
 
+For an opt-in matched diagnostic scorer, `diagnostic_scorer.score_pair`
+accepts exactly immutable 16 kHz little-endian mono PCM16 source, rendered
+and target bytes. The renderer must match source length; target length may
+differ. Its fixed metric names (`diagnostic_scorer.METRICS`) are:
+
+- `envelope_db`: mean absolute 52-band centered envelope difference on
+  active source frames.
+- `delta_db`: mean absolute difference of adjacent-frame envelope
+  increments on adjacent active source frames.
+- `low_band_energy_db`: rendered sub-65 Hz relative band energy in dB
+  (a raw observation, not an error or a lower-is-better score).
+- `periodicity_1500_3500_abs_error`: absolute target/rendered 1.5–3.5 kHz
+  periodicity difference.
+- `upper_band_3500_7500_abs_error_db`: absolute target/rendered 3.5–7.5 kHz
+  relative band energy difference in dB.
+
+This callback reuses the existing standalone Python DTW aligner, acoustic
+extractor, and WORLD-based artifact function (`pyworld`, as already pinned in
+`requirements-world.txt`). It aligns only the source and target, rounds the
+target indices, and uses the historical trajectory-study formulas on the
+actual **quantized** render bytes, not the original study's floating
+waveform. It does not import the historical corpus runner, access any files,
+or establish that an alignment is linguistically correct. Constant, invalid,
+out-of-bounds, nonfinite or undefined measurements (including missing
+adjacent active source frames) are refused, not replaced by a favorable
+number. No metric thresholds or model selection are added. The policy must
+still bind the actual callable and declare these names; the scorer does not
+authorize evaluation itself. These diagnostics are not listening ratings,
+voice identity, naturalness or proof that a candidate is qualified.
+
 The callbacks are not hostile-code isolated processes; use independent custody
 and trusted implementation/version pins separately. File modification and
 incorrect real speaker identity cannot be ruled out by a matching hash.
